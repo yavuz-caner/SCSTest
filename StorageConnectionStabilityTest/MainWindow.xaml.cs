@@ -19,6 +19,7 @@ public partial class MainWindow : Window
 {
     private List<DiskInfo> Disks = new();
     private CancellationTokenSource? TestCancellation;
+    private CancellationTokenSource? SleepMonitorCancellation;
     private HwndSource? WindowSource;
 
     private bool DeviceMonitoringEnabled = false;
@@ -35,10 +36,39 @@ public partial class MainWindow : Window
     private string TestedDiskDisconnectPath = "";
 
     private readonly object DisconnectSync = new();
+    private readonly object MonitorSync = new();
+    private DateTime? CurrentOfflineSince;
+    private DateTime? systemSleepAt;
+    private DateTime? lastSystemResumeAt;
+    private bool systemSuspended;
+    private bool querying;
+    private string profile = "";
+    private void ProfileChanged(object sender, SelectionChangedEventArgs e) => UpdateControls();
+
+    private void UpdateControls()
+    {
+        if (QueryPowerButton == null) return;
+        bool ready = DiskGrid.SelectedItem is DiskInfo && MediaBox.SelectedIndex >= 0 && FormBox.SelectedIndex >= 0;
+        bool monitoring = SleepMonitorCancellation != null;
+        bool free = !monitoring && TestCancellation == null && !StopButton.IsEnabled && !querying;
+        DiskGrid.IsEnabled = MediaBox.IsEnabled = FormBox.IsEnabled = RefreshButton.IsEnabled = free;
+        StartButton.IsEnabled = ReadStartButton.IsEnabled = MonitorStartButton.IsEnabled = ready && free;
+        QueryPowerButton.IsEnabled = ready && !querying && (free || monitoring && SampleBox.IsChecked != true);
+        SampleBox.IsEnabled = free && MediaBox.SelectedIndex == 0;
+        if (MediaBox.SelectedIndex != 0) SampleBox.IsChecked = false;
+        if (ready) profile = $"{((ComboBoxItem)MediaBox.SelectedItem).Content} / {((ComboBoxItem)FormBox.SelectedItem).Content}";
+        QueryPowerButton.Content = MediaBox.SelectedIndex == 1 ? "Windows güç durumunu sorgula" : "HDD güç modunu sorgula";
+    }
     public MainWindow()
     {
         InitializeComponent();
+        var area = SystemParameters.WorkArea;
+        MinWidth = Math.Min(MinWidth, area.Width);
+        MinHeight = Math.Min(MinHeight, area.Height);
+        Width = Math.Min(Width, area.Width);
+        Height = Math.Min(Height, area.Height);
 
+        UpdateControls();
         LoadSystem();
         LoadDisks();
 
@@ -66,7 +96,8 @@ public partial class MainWindow : Window
 
         RegisterDiskDeviceNotification();
 
-        StatusText.Text = "Hazır – Cihaz izleme aktif";
+        if (DeviceNotificationHandle != IntPtr.Zero)
+            StatusText.Text = "Hazır – Cihaz izleme aktif";
     }
 
 
@@ -125,7 +156,7 @@ public partial class MainWindow : Window
                 NativeMethods.RegisterDeviceNotification(
                     hwnd,
                     filter,
-                    NativeMethods.DEVICE_NOTIFY_WINDOW_HANDLE);
+                    4); // DEVICE_NOTIFY_ALL_INTERFACE_CLASSES
 
             if (DeviceNotificationHandle == IntPtr.Zero)
             {
@@ -217,6 +248,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
+        SleepMonitorCancellation?.Cancel();
         if (DeviceNotificationHandle != IntPtr.Zero)
         {
             NativeMethods.UnregisterDeviceNotification(
@@ -242,9 +274,41 @@ public partial class MainWindow : Window
     ref bool handled)
     {
         const int WM_DEVICECHANGE = 0x0219;
+        const int WM_POWERBROADCAST = 0x0218;
+        const int PBT_APMSUSPEND = 0x0004;
+        const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+        const int PBT_APMRESUMESUSPEND = 0x0007;
 
         const int DBT_DEVICEARRIVAL = 0x8000;
         const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
+
+        if (msg == WM_POWERBROADCAST)
+        {
+            int powerEvent = wParam.ToInt32();
+            if (powerEvent == PBT_APMSUSPEND)
+            {
+                systemSuspended = true;
+                systemSleepAt = DateTime.Now;
+                lastSystemResumeAt = null;
+                if (SleepMonitorCancellation != null)
+                    RegisterDeviceEvent("Windows sistem uykuya geçiyor");
+            }
+            else if (powerEvent == PBT_APMRESUMEAUTOMATIC || powerEvent == PBT_APMRESUMESUSPEND)
+            {
+                if (systemSuspended || lastSystemResumeAt == null)
+                {
+                    lastSystemResumeAt = DateTime.Now;
+                    string duration = systemSleepAt is DateTime since
+                        ? $"\r\nUyku ve uyanış bildirimleri arası: {FormatDuration(lastSystemResumeAt.Value - since)}"
+                        : "";
+                    if (SleepMonitorCancellation != null)
+                        RegisterDeviceEvent("Windows sistem uykudan çıktı" + duration);
+                }
+                systemSuspended = false;
+                systemSleepAt = null;
+            }
+            return IntPtr.Zero;
+        }
 
         if (msg != WM_DEVICECHANGE)
             return IntPtr.Zero;
@@ -260,39 +324,38 @@ public partial class MainWindow : Window
             return IntPtr.Zero;
         }
 
-        string eventName =
-            eventCode == DBT_DEVICEARRIVAL
-                ? "CİHAZ EKLENDİ"
-                : "CİHAZ ÇIKARILDI";
-
         string devicePath =
             GetDeviceInterfacePath(lParam);
 
         if (string.IsNullOrWhiteSpace(devicePath))
             return IntPtr.Zero;
 
-        bool matched = false;
-
-        if (DiskGrid.SelectedItem is DiskInfo selectedDisk)
+        if (DiskGrid.SelectedItem is not DiskInfo selected) return IntPtr.Zero;
+        bool diskEvent = devicePath.Contains(NativeMethods.GUID_DEVINTERFACE_DISK.ToString("B"), StringComparison.OrdinalIgnoreCase)
+            && MatchesInstance(devicePath, selected.PNPDeviceID);
+        bool usbEvent = devicePath.Contains("{a5dcbf10-6530-11d2-901f-00c04fb951ed}", StringComparison.OrdinalIgnoreCase)
+            && MatchesInstance(devicePath, selected.UsbParentDeviceId);
+        if (!diskEvent && !(usbEvent && SleepMonitorCancellation != null)) return IntPtr.Zero;
+        bool arrived = eventCode == DBT_DEVICEARRIVAL;
+        string message = $"{(usbEvent ? "USB aygıtı" : "Disk arabirimi")} {(arrived ? "eklendi" : "kaldırıldı")}\r\n{devicePath}";
+        bool powerTransition = systemSuspended ||
+            lastSystemResumeAt is DateTime resumed && DateTime.Now - resumed < TimeSpan.FromMinutes(1);
+        if (powerTransition)
+            message += "\r\nWindows uyku/uyanış geçişi sırasında";
+        if (diskEvent && SleepMonitorCancellation != null)
         {
-            matched =
-                IsDevicePathForDisk(
-                    devicePath,
-                    selectedDisk);
+            if (!arrived) CurrentOfflineSince ??= DateTime.Now;
+            else if (CurrentOfflineSince is DateTime since)
+            {
+                message += $"\r\nİki bildirim arası: {FormatDuration(DateTime.Now - since)}";
+                CurrentOfflineSince = null;
+            }
         }
-
-        // Test edilen disk değilse olayı dikkate alma.
-        if (!matched)
-            return IntPtr.Zero;
-
-        string message =
-            $"TEST EDİLEN DİSK: {eventName}\r\n" +
-            $"{devicePath}";
 
         // Test sırasında seçilen disk çıkarıldıysa
         // gerçek bağlantı kesintisi olarak kaydet.
         if (eventCode == DBT_DEVICEREMOVECOMPLETE &&
-            TestCancellation != null)
+            TestCancellation != null && !powerTransition)
         {
             lock (DisconnectSync)
             {
@@ -356,14 +419,12 @@ public partial class MainWindow : Window
         }
     }
 
-    private bool IsDevicePathForDisk(
-    string devicePath,
-    DiskInfo disk)
+    private static bool MatchesInstance(string devicePath, string instance)
     {
         if (string.IsNullOrWhiteSpace(devicePath))
             return false;
 
-        if (string.IsNullOrWhiteSpace(disk.PNPDeviceID))
+        if (string.IsNullOrWhiteSpace(instance))
             return false;
 
         string path =
@@ -396,16 +457,7 @@ public partial class MainWindow : Window
                 '#',
                 '\\');
 
-        string pnp =
-            disk.PNPDeviceID.Trim();
-
-        return
-            path.StartsWith(
-                pnp,
-                StringComparison.OrdinalIgnoreCase) ||
-            pnp.StartsWith(
-                path,
-                StringComparison.OrdinalIgnoreCase);
+        return string.Equals(path, instance, StringComparison.OrdinalIgnoreCase);
     }
 
     private void RegisterDeviceEvent(string message)
@@ -421,13 +473,11 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             StatusText.Text = message;
-
-            DetailBox.Text =
+            MonitorLogBox.Text =
                 "CANLI CİHAZ OLAYI\r\n" +
                 "=================\r\n\r\n" +
-                string.Join(
-                    "\r\n",
-                    DeviceEvents);
+                string.Join("\r\n", DeviceEvents);
+            MonitorLogBox.ScrollToEnd();
         });
     }
 
@@ -466,7 +516,7 @@ public partial class MainWindow : Window
                     Model = disk["Model"]?.ToString() ?? "",
                     InterfaceType = disk["InterfaceType"]?.ToString() ?? "",
                     PNPDeviceID = disk["PNPDeviceID"]?.ToString() ?? "",
-                    SerialNumber = disk["SerialNumber"]?.ToString() ?? ""
+                    SerialNumber = CleanSerialNumber(disk["SerialNumber"]?.ToString())
                 };
 
                 if (long.TryParse(
@@ -532,6 +582,30 @@ public partial class MainWindow : Window
         }
     }
 
+
+    private static string CleanSerialNumber(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return "Bildirilmiyor";
+
+        // Kontrol karakterlerini ve görünmeyen karakterleri temizle.
+        string cleaned = new string(
+            value.Where(c => !char.IsControl(c)).ToArray()).Trim();
+
+        if (string.IsNullOrWhiteSpace(cleaned))
+            return "Bildirilmiyor";
+
+        // Bazı USB köprüleri seri numarasını hatalı veya anlamsız döndürebilir.
+        // Yalnızca rakam, harf ve yaygın ayırıcılar kaldığında anlamlı kabul et.
+        bool hasMeaningfulCharacter = cleaned.Any(char.IsLetterOrDigit);
+
+        // Yalnızca sıfırlardan oluşan değerleri geçersiz kabul et.
+        bool onlyZeros = cleaned.All(c => c == '0');
+
+        return hasMeaningfulCharacter && !onlyZeros
+            ? cleaned
+            : "Bildirilmiyor";
+    }
 
     // ---------------------------------------------------------
     // DİSK NUMARASI
@@ -852,6 +926,50 @@ public partial class MainWindow : Window
     }
 
 
+    private string FindSuitableTestDrive(
+    DiskInfo disk,
+    long targetBytes)
+    {
+        if (string.IsNullOrWhiteSpace(disk.DriveLetter))
+            return "";
+
+        var candidates = new List<(string Drive, long FreeSpace)>();
+
+        foreach (string driveLetter in disk.DriveLetter.Split(','))
+        {
+            string drive = driveLetter.Trim();
+
+            if (string.IsNullOrWhiteSpace(drive))
+                continue;
+
+            try
+            {
+                var driveInfo = new DriveInfo(drive);
+
+                if (!driveInfo.IsReady)
+                    continue;
+
+                if (driveInfo.AvailableFreeSpace >= targetBytes)
+                {
+                    candidates.Add(
+                        (drive, driveInfo.AvailableFreeSpace));
+                }
+            }
+            catch
+            {
+                // Okunamayan bölüm değerlendirme dışı bırakılır.
+            }
+        }
+
+        // Test dosyasını sığdırabilecek bölümler arasından
+        // en fazla boş alana sahip olanı seç.
+        return candidates
+            .OrderByDescending(x => x.FreeSpace)
+            .Select(x => x.Drive)
+            .FirstOrDefault() ?? "";
+    }
+
+
     // ---------------------------------------------------------
     // DİSK SEÇİMİ
     // ---------------------------------------------------------
@@ -860,6 +978,8 @@ public partial class MainWindow : Window
         object sender,
         SelectionChangedEventArgs e)
     {
+        MediaBox.SelectedIndex = FormBox.SelectedIndex = -1;
+        UpdateControls();
         if (DiskGrid.SelectedItem is not DiskInfo d)
             return;
 
@@ -928,10 +1048,202 @@ rapora alınacaktır. Windows tarafından çip modeli
 açıkça bildirilmezse tahmin yapılmayacaktır.";
     }
 
+    private async void MonitorStartButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (DiskGrid.SelectedItem is not DiskInfo disk)
+        {
+            MessageBox.Show("Önce izlenecek diski seçin.", "Uyarı", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (TestCancellation != null || SleepMonitorCancellation != null) return;
+
+        bool sampleAta = SampleBox.IsChecked == true && MediaBox.SelectedIndex == 0;
+        profile = $"{((ComboBoxItem)MediaBox.SelectedItem).Content} / {((ComboBoxItem)FormBox.SelectedItem).Content}";
+        DeviceEvents.Clear();
+        MonitorLogBox.Clear();
+        lock (MonitorSync)
+        {
+            CurrentOfflineSince = null;
+        }
+        systemSuspended = false;
+        systemSleepAt = null;
+        lastSystemResumeAt = null;
+        SleepMonitorCancellation = new CancellationTokenSource();
+        UpdateControls();
+        MonitorStartButton.IsEnabled = false;
+        MonitorStopButton.IsEnabled = true;
+        StartButton.IsEnabled = false;
+        ReadStartButton.IsEnabled = false;
+        var elapsed = Stopwatch.StartNew();
+        RegisterDeviceEvent($"İzleme başladı\r\n{disk.Model} — PhysicalDrive{disk.DiskNumber} — {profile}");
+        if (DeviceNotificationHandle == IntPtr.Zero)
+            RegisterDeviceEvent("Windows aygıt bildirim kaydı açılamadı.");
+        try
+        {
+            var token = SleepMonitorCancellation.Token;
+            string? previous = null, previousAta = null;
+            while (!token.IsCancellationRequested)
+            {
+                if (systemSuspended)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), token);
+                    continue;
+                }
+                string state = PowerObservation.WindowsState(disk.PNPDeviceID);
+                if (state != previous) RegisterDeviceEvent(state);
+                previous = state;
+                if (sampleAta && CurrentOfflineSince == null)
+                {
+                    string result;
+                    try { result = await Task.Run(() => QueryAtaPowerMode(disk)); }
+                    catch (InvalidOperationException ex) { result = ex.Message; }
+                    token.ThrowIfCancellationRequested();
+                    if (result != previousAta)
+                        RegisterDeviceEvent($"{result} | İzleme başlangıcından geçen: {FormatDuration(elapsed.Elapsed)}");
+                    previousAta = result;
+                }
+                else previousAta = null;
+                await Task.Delay(TimeSpan.FromSeconds(15), token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            RegisterDeviceEvent($"İZLEME HATASI\r\n{ex.GetType().Name}: {ex.Message}");
+            StatusText.Text = "İzleme hatası oluştu.";
+        }
+        finally
+        {
+            SleepMonitorCancellation?.Dispose();
+            SleepMonitorCancellation = null;
+            MonitorStartButton.IsEnabled = true;
+            MonitorStopButton.IsEnabled = false;
+            StartButton.IsEnabled = true;
+            ReadStartButton.IsEnabled = true;
+            UpdateControls();
+            if (StatusText.Text != "İzleme hatası oluştu.")
+            {
+                StatusText.Text = "Uyku izleme durduruldu.";
+                RegisterDeviceEvent("İzleme durduruldu");
+            }
+            SaveReport(string.Join(Environment.NewLine, DeviceEvents));
+            MonitorLogBox.AppendText(Environment.NewLine + StatusText.Text);
+        }
+    }
+
+    private void MonitorStopButton_Click(object sender, RoutedEventArgs e) => SleepMonitorCancellation?.Cancel();
+
+    private static string FormatDuration(TimeSpan duration) =>
+        duration < TimeSpan.Zero ? "belirsiz" : $"{(int)duration.TotalMinutes} dk {duration.Seconds} sn";
+
+    private async void QueryPowerButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (DiskGrid.SelectedItem is not DiskInfo disk)
+        {
+            MessageBox.Show("Önce sorgulanacak diski seçin.", "Disk seçilmedi", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        MessageBoxResult answer = MessageBox.Show(
+            $"{disk.Model} için güç durumu bir kez sorgulansın mı?",
+            "Motor durumunu sorgula",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (answer != MessageBoxResult.Yes) return;
+
+        bool mechanical = MediaBox.SelectedIndex == 0;
+        querying = true;
+        UpdateControls();
+        StatusText.Text = "Güç durumu sorgulanıyor...";
+        try
+        {
+            string result = await Task.Run(() => mechanical ? QueryAtaPowerMode(disk) : PowerObservation.WindowsState(disk.PNPDeviceID));
+            RegisterDeviceEvent($"Güç durumu sorgusu\r\nDisk: {disk.Model} — PhysicalDrive{disk.DiskNumber}\r\nSonuç: {result}");
+            StatusText.Text = result;
+        }
+        catch (Exception ex)
+        {
+            string result = $"Sorgu başarısız: {ex.GetType().Name}: {ex.Message}";
+            RegisterDeviceEvent($"Güç durumu sorgusu\r\nDisk: {disk.Model}\r\nSonuç: {result}");
+            StatusText.Text = result;
+        }
+        finally
+        {
+            querying = false;
+            UpdateControls();
+        }
+    }
+
+    private static string QueryAtaPowerMode(DiskInfo disk)
+    {
+        string path = PowerObservation.DiskPath(disk.PNPDeviceID);
+        IntPtr handle = NativeMethods.CreateFile(
+            path,
+            0xC0000000, // GENERIC_READ | GENERIC_WRITE, required by ATA pass-through
+            NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE,
+            IntPtr.Zero,
+            3, // OPEN_EXISTING
+            0,
+            IntPtr.Zero);
+        if (handle == NativeMethods.INVALID_HANDLE_VALUE)
+        {
+            int error = Marshal.GetLastWin32Error();
+            return $"Disk arabirimi açılamadı. Windows hata {error}: {new System.ComponentModel.Win32Exception(error).Message}";
+        }
+
+        try
+        {
+            var command = new NativeMethods.ATA_PASS_THROUGH_EX
+            {
+                Length = (ushort)Marshal.SizeOf<NativeMethods.ATA_PASS_THROUGH_EX>(),
+                AtaFlags = 0,
+                TimeOutValue = 5,
+                PreviousTaskFile = new byte[8],
+                CurrentTaskFile = new byte[8]
+            };
+            command.CurrentTaskFile[6] = 0xE5; // CHECK POWER MODE (non-data)
+
+            int size = Marshal.SizeOf<NativeMethods.ATA_PASS_THROUGH_EX>();
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                Marshal.StructureToPtr(command, buffer, false);
+                bool ok = NativeMethods.DeviceIoControl(
+                    handle,
+                    NativeMethods.IOCTL_ATA_PASS_THROUGH,
+                    buffer,
+                    size,
+                    buffer,
+                    size,
+                    out int returned,
+                    IntPtr.Zero);
+                if (!ok)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error is 1 or 50 or 87) return PowerObservation.QuerySat(handle);
+                    return $"ATA pass-through başarısız. Windows hata {error}: {new System.ComponentModel.Win32Exception(error).Message}";
+                }
+
+                if (returned < size) return $"ATA yanıtı: {returned} bayt.";
+                command = Marshal.PtrToStructure<NativeMethods.ATA_PASS_THROUGH_EX>(buffer);
+                byte status = command.CurrentTaskFile[6];
+                byte errorRegister = command.CurrentTaskFile[0];
+                byte sectorCount = command.CurrentTaskFile[1];
+
+                if ((status & 0x01) != 0)
+                    return $"ATA hata biti: status=0x{status:X2}, error=0x{errorRegister:X2}";
+
+                return PowerObservation.Mode(status, sectorCount);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        finally { NativeMethods.CloseHandle(handle); }
+    }
 
     // ---------------------------------------------------------
     // YAZMA TESTİ
     // ---------------------------------------------------------
+
 
     private async void StartButton_Click(
         object sender,
@@ -959,11 +1271,7 @@ açıkça bildirilmezse tahmin yapılmayacaktır.";
             return;
         }
 
-        string drive =
-            disk.DriveLetter
-                .Split(',')[0]
-                .Trim();
-
+        // Test miktarını kontrol et
         if (!double.TryParse(
             SizeBox.Text.Replace(',', '.'),
             System.Globalization.NumberStyles.Float,
@@ -980,9 +1288,31 @@ açıkça bildirilmezse tahmin yapılmayacaktır.";
             return;
         }
 
+        // Test miktarını byte cinsinden hesapla
         long targetBytes =
             (long)(gb * 1024 * 1024 * 1024);
 
+        // Fiziksel diske bağlı bölümler arasından
+        // yeterli boş alanı olan bölümü seç
+        string drive = FindSuitableTestDrive(
+            disk,
+            targetBytes);
+
+        if (string.IsNullOrWhiteSpace(drive))
+        {
+            MessageBox.Show(
+                "Seçilen fiziksel diske bağlı bölümlerde " +
+                "test için yeterli boş alan bulunamadı.\n\n" +
+                $"Gerekli alan: {FormatSize(targetBytes)}\n\n" +
+                $"Disk üzerindeki bölümler: {disk.DriveLetter}",
+                "Yetersiz Alan",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+
+            return;
+        }
+
+        // Seçilen sürücünün hazır olup olmadığını kontrol et
         try
         {
             var driveInfo = new DriveInfo(drive);
@@ -994,19 +1324,6 @@ açıkça bildirilmezse tahmin yapılmayacaktır.";
                     "Hata",
                     MessageBoxButton.OK,
                     MessageBoxImage.Error);
-
-                return;
-            }
-
-            if (driveInfo.AvailableFreeSpace < targetBytes)
-            {
-                MessageBox.Show(
-                    $"Test için yeterli boş alan yok.\n\n" +
-                    $"Gerekli: {FormatSize(targetBytes)}\n" +
-                    $"Boş alan: {FormatSize(driveInfo.AvailableFreeSpace)}",
-                    "Yetersiz Alan",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
 
                 return;
             }
@@ -1022,9 +1339,11 @@ açıkça bildirilmezse tahmin yapılmayacaktır.";
             return;
         }
 
+        // Test hazırlıkları
         SetTestRunning(true);
 
         DeviceEvents.Clear();
+
         lock (DisconnectSync)
         {
             TestedDiskDisconnected = false;
@@ -1039,8 +1358,8 @@ açıkça bildirilmezse tahmin yapılmayacaktır.";
 
         try
         {
-             await Task.Run(() =>
-                 RunWriteTestAsync(
+            await Task.Run(() =>
+                RunWriteTestAsync(
                     disk,
                     drive,
                     targetBytes,
@@ -1053,6 +1372,532 @@ açıkça bildirilmezse tahmin yapılmayacaktır.";
 
             SetTestRunning(false);
         }
+    }
+
+
+    // ---------------------------------------------------------
+    // SÜREKLİ OKUMA TESTİ - v0.4.0-alpha
+    // ---------------------------------------------------------
+
+    private async void ReadStartButton_Click(
+    object sender,
+    RoutedEventArgs e)
+    {
+        if (DiskGrid.SelectedItem is not DiskInfo disk)
+        {
+            MessageBox.Show(
+                "Önce test yapılacak depolama birimini seçin.",
+                "Uyarı",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(disk.DriveLetter))
+        {
+            MessageBox.Show(
+                "Seçilen fiziksel diske bağlı bir sürücü harfi bulunamadı.",
+                "Uyarı",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+
+            return;
+        }
+
+        // Test dosyası boyutunu kontrol et
+        if (!double.TryParse(
+            ReadSizeBox.Text.Replace(',', '.'),
+            System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out double gb) ||
+            gb <= 0 || gb > 1024)
+        {
+            MessageBox.Show(
+                "Okuma dosyası için 0'dan büyük ve en fazla 1024 GB bir değer girin.",
+                "Uyarı",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+
+            return;
+        }
+
+        // Test süresini kontrol et
+        if (!int.TryParse(ReadDurationBox.Text, out int minutes) ||
+            minutes < 1 || minutes > 1440)
+        {
+            MessageBox.Show(
+                "Test süresini 1 ile 1440 dakika arasında girin.",
+                "Uyarı",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+
+            return;
+        }
+
+        // Test dosyası boyutunu byte cinsinden hesapla
+        long targetBytes =
+            (long)(gb * 1024 * 1024 * 1024);
+
+        // Fiziksel diske bağlı bölümler arasından
+        // test dosyasına yeterli alanı olan bölümü seç
+        string drive = FindSuitableTestDrive(disk, targetBytes);
+
+        if (string.IsNullOrWhiteSpace(drive))
+        {
+            MessageBox.Show(
+                "Seçilen fiziksel diske bağlı bölümlerde " +
+                "test dosyası için yeterli boş alan bulunamadı.\n\n" +
+                $"Gerekli alan: {FormatSize(targetBytes)}\n\n" +
+                $"Disk üzerindeki bölümler: {disk.DriveLetter}",
+                "Yetersiz Alan",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+
+            return;
+        }
+
+        // Seçilen sürücünün hazır olup olmadığını kontrol et
+        try
+        {
+            var driveInfo = new DriveInfo(drive);
+
+            if (!driveInfo.IsReady)
+            {
+                MessageBox.Show(
+                    "Seçilen sürücü hazır değil.",
+                    "Hata",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                ex.Message,
+                "Disk Bilgisi Hatası",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+
+            return;
+        }
+
+        // Test hazırlıkları
+        SetTestRunning(true);
+
+        DeviceEvents.Clear();
+
+        lock (DisconnectSync)
+        {
+            TestedDiskDisconnected = false;
+            TestedDiskDisconnectTime = null;
+            TestedDiskDisconnectPath = "";
+        }
+
+        SummaryBox.Clear();
+        TestProgress.Value = 0;
+
+        StatusText.Text = "Okuma testi hazırlanıyor...";
+
+        TestCancellation = new CancellationTokenSource();
+
+        CancellationToken token = TestCancellation.Token;
+
+        try
+        {
+            await Task.Run(() =>
+                RunReadTestAsync(
+                    disk,
+                    drive,
+                    targetBytes,
+                    TimeSpan.FromMinutes(minutes),
+                    token));
+        }
+        finally
+        {
+            TestCancellation?.Dispose();
+            TestCancellation = null;
+
+            SetTestRunning(false);
+        }
+    }
+
+
+    private async Task RunReadTestAsync(
+        DiskInfo disk,
+        string drive,
+        long targetBytes,
+        TimeSpan duration,
+        CancellationToken token)
+    {
+        string root = drive.EndsWith("\\") ? drive : drive + "\\";
+
+        string testDirectory =
+            Path.Combine(root, "StorageConnectionStabilityTest");
+
+        string testFile = Path.Combine(
+            testDirectory,
+            $"SCS_ReadTest_{DateTime.Now:yyyyMMdd_HHmmss_fff}.bin");
+
+        const int bufferSize = 4 * 1024 * 1024; // 4 MB
+
+        byte[] buffer = new byte[bufferSize];
+
+        for (int i = 0; i < buffer.Length; i++)
+            buffer[i] = (byte)((i * 31 + 17) & 0xFF);
+
+        long totalRead = 0;
+        var speeds = new List<double>();
+
+        string status = "BİLİNMİYOR";
+        string failureReason = "";
+        DateTime? failureTime = null;
+        string? errorMessage = null;
+        
+        bool cleanupSuccess = false;
+
+        DateTime operationStart = DateTime.Now;
+        Stopwatch readWatch = new Stopwatch();
+
+        // Kesinti veya I/O hatası anındaki değerler
+        long totalReadAtFailure = 0;
+        double elapsedAtFailureSeconds = 0;
+        double averageSpeedAtFailure = 0;
+        bool failureSnapshotCaptured = false;
+
+        void CaptureFailureSnapshot(DateTime? eventTime = null)
+        {
+            if (failureSnapshotCaptured)
+                return;
+
+            failureSnapshotCaptured = true;
+            failureTime = eventTime ?? DateTime.Now;
+
+            totalReadAtFailure = totalRead;
+            elapsedAtFailureSeconds = readWatch.Elapsed.TotalSeconds;
+
+            averageSpeedAtFailure = elapsedAtFailureSeconds > 0
+                ? totalReadAtFailure / 1024d / 1024d / elapsedAtFailureSeconds
+                : 0;
+        }
+
+        void MarkDisconnect(string reason)
+        {
+            status = "BAĞLANTI KESİNTİSİ";
+            failureReason = reason;
+
+            CaptureFailureSnapshot(
+                TestedDiskDisconnectTime ?? DateTime.Now);
+        }
+
+        try
+        {
+            Directory.CreateDirectory(testDirectory);
+
+            // Ölçüm başlamadan önce dosyaya gerçek veri yazılır.
+            Dispatcher.Invoke(() =>
+                StatusText.Text = "Okuma testi hazırlanıyor – test dosyası yazılıyor...");
+
+            using (var output = new FileStream(
+                testFile,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.Read,
+                bufferSize,
+                FileOptions.SequentialScan))
+            {
+                 long prepared = 0;
+
+                while (prepared < targetBytes)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    if (TestedDiskDisconnected)
+                        throw new IOException("Test dosyası hazırlanırken cihaz bağlantısı kesildi.");
+
+                    int count = (int)Math.Min(buffer.Length, targetBytes - prepared);
+
+                    output.Write(buffer, 0, count);
+                    prepared += count;
+
+                    double prepProgress = prepared * 10d / targetBytes;
+
+                    Dispatcher.Invoke(() =>
+                    {
+                        TestProgress.Value = Math.Min(10, prepProgress);
+                        StatusText.Text =
+                            $"Dosya hazırlanıyor: {FormatSize(prepared)} / " +
+                            $"{FormatSize(targetBytes)}";
+                    });
+                }
+
+                output.Flush(true);
+            }
+
+            token.ThrowIfCancellationRequested();
+
+            if (TestedDiskDisconnected)
+            {
+                MarkDisconnect(
+    "Okuma başlamadan önce cihaz bağlantısı kesildi.");
+            }
+            else
+            {
+                // Okuma süresi ve hız ölçümü burada başlar.
+                readWatch.Start();
+
+                using var input = new FileStream(
+                    testFile,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    bufferSize,
+                    FileOptions.SequentialScan);
+
+                while (readWatch.Elapsed < duration)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    if (TestedDiskDisconnected)
+                    {
+                        MarkDisconnect(
+    "Okuma testi sırasında cihaz çıkarma olayı algılandı.");
+                        break;
+                    }
+
+                    input.Position = 0;
+                    long bytesThisPass = 0;
+
+                    while (bytesThisPass < targetBytes &&
+                           readWatch.Elapsed < duration)
+                    {
+                        token.ThrowIfCancellationRequested();
+
+                        if (TestedDiskDisconnected)
+                        {
+                            MarkDisconnect(
+    "Okuma testi sırasında cihaz çıkarma olayı algılandı.");
+                            break;
+                        }
+
+                        Stopwatch chunkWatch = Stopwatch.StartNew();
+
+                        int read = input.Read(
+                            buffer,
+                            0,
+                            (int)Math.Min(buffer.Length, targetBytes - bytesThisPass));
+
+                        chunkWatch.Stop();
+
+                        if (read == 0)
+                            throw new EndOfStreamException(
+                                "Test dosyası beklenenden önce sona erdi.");
+
+                        bytesThisPass += read;
+                        totalRead += read;
+
+                        double seconds = Math.Max(
+                            chunkWatch.Elapsed.TotalSeconds, 0.000001);
+
+                        speeds.Add(read / 1024d / 1024d / seconds);
+
+                        double progress =
+                            readWatch.Elapsed.TotalSeconds /
+                            duration.TotalSeconds * 100d;
+
+                        Dispatcher.Invoke(() =>
+                        {
+                            TestProgress.Value = 10 + Math.Min(90, progress * 0.9);
+
+                            StatusText.Text =
+                                $"Okunuyor: {FormatSize(totalRead)} toplam veri | " +
+                                $"Geçen süre: {readWatch.Elapsed:hh\\:mm\\:ss}";
+                        });
+                    }
+
+                    if (status == "BAĞLANTI KESİNTİSİ")
+                        break;
+                }
+
+                readWatch.Stop();
+
+                if (status == "BİLİNMİYOR")
+                    status = "BAŞARILI";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            readWatch.Stop();
+            status = "KULLANICI TARAFINDAN DURDURULDU";
+            failureReason = "Test kullanıcı tarafından durduruldu.";
+        }
+        catch (Exception ex)
+        {
+            readWatch.Stop();
+
+            DateTime ioErrorTime = DateTime.Now;
+            bool disconnectDetected = TestedDiskDisconnected;
+
+            if (!disconnectDetected)
+            {
+                disconnectDetected =
+                    await WaitForDisconnectAfterIoErrorAsync(ioErrorTime);
+            }
+
+            if (disconnectDetected)
+            {
+                MarkDisconnect(
+                    "Okuma işlemi sırasında hata oluştu ve cihaz bağlantı kesintisi algılandı.");
+            }
+            else
+            {
+                status = "BAĞLANTI / I/O HATASI";
+                failureReason = "Okuma işlemi başarısız oldu.";
+
+                CaptureFailureSnapshot(ioErrorTime);
+            }
+
+            errorMessage = $"{ex.GetType().Name}: {ex.Message}";
+        }
+        finally
+        {
+            readWatch.Stop();
+
+            try
+            {
+                if (File.Exists(testFile))
+                    File.Delete(testFile);
+
+                cleanupSuccess = !File.Exists(testFile);
+
+                if (Directory.Exists(testDirectory) &&
+                    Directory.GetFiles(testDirectory).Length == 0)
+                {
+                    Directory.Delete(testDirectory);
+                }
+            }
+            catch
+            {
+                cleanupSuccess = false;
+            }
+        }
+
+        DateTime endTime = DateTime.Now;
+        double elapsedSeconds = readWatch.Elapsed.TotalSeconds;
+        double averageSpeed = elapsedSeconds > 0
+            ? totalRead / 1024d / 1024d / elapsedSeconds
+            : 0;
+
+        var report = new StringBuilder();
+
+        report.AppendLine("STORAGE CONNECTION STABILITY TEST RAPORU");
+        report.AppendLine("Sürekli okuma testi - v0.4.0-alpha");
+        report.AppendLine();
+
+        report.AppendLine($"Rapor tarihi       : {DateTime.Now:dd.MM.yyyy HH:mm:ss}");
+        report.AppendLine($"Test başlangıcı    : {operationStart:dd.MM.yyyy HH:mm:ss}");
+        report.AppendLine($"Test bitişi        : {endTime:dd.MM.yyyy HH:mm:ss}");
+        report.AppendLine($"Sürücü             : {drive}");
+        report.AppendLine($"Disk               : PhysicalDrive{disk.DiskNumber}");
+        report.AppendLine($"Model              : {disk.Model}");
+        report.AppendLine($"Kapasite           : {disk.SizeText}");
+        report.AppendLine($"USB VID/PID        : {disk.UsbParentVidPid}");
+        report.AppendLine($"USB cihazı         : {disk.UsbParentName}");
+        report.AppendLine($"USB PNP            : {disk.UsbParentDeviceId}");
+        report.AppendLine();
+
+        report.AppendLine("TEST PARAMETRELERİ");
+        report.AppendLine($"Test dosyası boyutu: {FormatSize(targetBytes)}");
+        report.AppendLine($"Hedef süre         : {duration}");
+        report.AppendLine($"Okuma süresi       : {readWatch.Elapsed}");
+        report.AppendLine($"Toplam okunan veri : {FormatSize(totalRead)}");
+        report.AppendLine("Okuma yöntemi      : Ardışık dosya okuma, Windows dosya önbelleği etkin olabilir.");
+        report.AppendLine();
+
+        report.AppendLine("HIZ SONUÇLARI");
+        report.AppendLine($"Minimum blok hızı  : {Min(speeds):0.00} MB/s");
+        report.AppendLine($"Maksimum blok hızı : {Max(speeds):0.00} MB/s");
+        report.AppendLine($"Ortalama okuma hızı: {averageSpeed:0.00} MB/s");
+        report.AppendLine();
+
+        if (failureSnapshotCaptured)
+        {
+            report.AppendLine();
+            report.AppendLine("KESİNTİ / HATA ANINDAKİ DURUM");
+
+            report.AppendLine(
+                $"Geçen süre         : {TimeSpan.FromSeconds(elapsedAtFailureSeconds).ToString(@"hh\:mm\:ss\.fff")}");
+
+            report.AppendLine(
+                $"Okunan veri        : {FormatSize(totalReadAtFailure)}");
+
+            report.AppendLine(
+                $"Ortalama hız       : {averageSpeedAtFailure:0.00} MB/s");
+
+            if (status == "BAĞLANTI KESİNTİSİ")
+            {
+                report.AppendLine(
+                    "Durdurma nedeni    : Windows disk arabirimini kaldırdı.");
+            }
+        }
+
+        if (TestedDiskDisconnectTime.HasValue)
+            report.AppendLine($"Kesinti zamanı     : {TestedDiskDisconnectTime:dd.MM.yyyy HH:mm:ss.fff}");
+
+        if (!string.IsNullOrWhiteSpace(TestedDiskDisconnectPath))
+            report.AppendLine($"Cihaz yolu         : {TestedDiskDisconnectPath}");
+
+        if (failureTime.HasValue)
+            report.AppendLine($"Hata zamanı        : {failureTime:dd.MM.yyyy HH:mm:ss.fff}");
+
+        if (!string.IsNullOrWhiteSpace(failureReason))
+            report.AppendLine($"Açıklama           : {failureReason}");
+
+        if (!string.IsNullOrWhiteSpace(errorMessage))
+            report.AppendLine($"Hata ayrıntısı     : {errorMessage}");
+
+        report.AppendLine($"Test dosyası       : {testFile}");
+        report.AppendLine($"Dosya temizliği    : {(cleanupSuccess ? "Başarılı" : "Başarısız / dosya kalmış olabilir")}");
+
+        report.AppendLine();
+        report.AppendLine("Not: Bu test bağlantı ve dosya okuma işlemini değerlendirir; disk sağlık testi değildir. Windows önbelleği okuma hızını etkileyebilir.");
+
+        SaveReport(report.ToString());
+
+        string summary =
+    $"Test: {duration.TotalMinutes:0} dk sürekli okuma, " +
+    $"{FormatSize(targetBytes)} test dosyası. " +
+    $"Okunan veri: {FormatSize(totalRead)}; " +
+    $"ortalama ölçülen hız: {averageSpeed:0.00} MB/s. " +
+    $"Sonuç: {status}.";
+
+        if (status == "BAĞLANTI KESİNTİSİ" && failureSnapshotCaptured)
+        {
+            summary +=
+                $" Kesinti anı: " +
+                $"{TimeSpan.FromSeconds(elapsedAtFailureSeconds).ToString(@"hh\:mm\:ss")}; " +
+                $"kesintiye kadar okunan veri: {FormatSize(totalReadAtFailure)}; " +
+                $"ortalama hız: {averageSpeedAtFailure:0.00} MB/s.";
+        }
+
+        Dispatcher.Invoke(() =>
+        {
+            SummaryBox.Text = summary;
+
+            if (status == "BAŞARILI")
+            {
+                TestProgress.Value = 100;
+                StatusText.Text = "Okuma testi tamamlandı";
+            }
+            else
+            {
+                StatusText.Text = $"Okuma testi tamamlandı – {status}";
+            }
+
+            DetailBox.Text = BuildDeviceDetail(disk);
+        });
     }
 
     private async Task<bool> WaitForDisconnectAfterIoErrorAsync(
@@ -1907,7 +2752,7 @@ açıkça bildirilmezse tahmin yapılmayacaktır.";
 
             File.WriteAllText(
                 file,
-                report,
+                $"Seçilen disk profili: {profile}{Environment.NewLine}{report}",
                 Encoding.UTF8);
 
             Dispatcher.Invoke(() =>
@@ -2038,9 +2883,16 @@ Model açıkça bildirilmiyorsa tahmin yapılmaz.";
 
     private void SetTestRunning(bool running)
     {
+        profile = $"{((ComboBoxItem)MediaBox.SelectedItem).Content} / {((ComboBoxItem)FormBox.SelectedItem).Content}";
         StartButton.IsEnabled = !running;
+        ReadStartButton.IsEnabled = !running;
         StopButton.IsEnabled = running;
         DiskGrid.IsEnabled = !running;
+
+        ReadSizeBox.IsEnabled = !running;
+        ReadDurationBox.IsEnabled = !running;
+        SizeBox.IsEnabled = !running;
+        UpdateControls();
     }
 
 
@@ -2171,6 +3023,7 @@ public class DiskInfo
 
 internal static class NativeMethods
 {
+    public const uint IOCTL_ATA_PASS_THROUGH = 0x0004D02C;
     public static readonly IntPtr INVALID_HANDLE_VALUE =
         new IntPtr(-1);
 
@@ -2207,10 +3060,42 @@ internal static class NativeMethods
         public int dbcc_reserved;
 
         public Guid dbcc_classguid;
+        public ushort dbcc_name;
 
         // dbcc_name değişken uzunlukta olduğu için
         // burada sabit alan kullanmıyoruz.
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ATA_PASS_THROUGH_EX
+    {
+        public ushort Length;
+        public ushort AtaFlags;
+        public byte PathId;
+        public byte TargetId;
+        public byte Lun;
+        public byte ReservedAsUchar;
+        public uint DataTransferLength;
+        public uint TimeOutValue;
+        public uint ReservedAsUlong;
+        public IntPtr DataBufferOffset;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+        public byte[] PreviousTaskFile;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+        public byte[] CurrentTaskFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DeviceIoControl(
+        IntPtr hDevice,
+        uint dwIoControlCode,
+        IntPtr lpInBuffer,
+        int nInBufferSize,
+        IntPtr lpOutBuffer,
+        int nOutBufferSize,
+        out int lpBytesReturned,
+        IntPtr lpOverlapped);
 
     [DllImport(
         "user32.dll",
@@ -2269,3 +3154,4 @@ internal static class NativeMethods
     public static extern bool CloseHandle(
         IntPtr hObject);
 }
+

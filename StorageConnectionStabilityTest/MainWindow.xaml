@@ -1,175 +1,250 @@
-﻿<Window x:Class="StorageConnectionStabilityTest.MainWindow"
+<Window x:Class="StorageConnectionStabilityTest.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Storage Connection Stability Test v0.3.0-alpha"
-        Height="760"
-        Width="1200"
-        MinHeight="650"
-        MinWidth="1000">
+        Title="Storage Connection Stability Test v0.4.0-alpha"
+        Height="780"
+        Width="1120"
+        MinHeight="620"
+        MinWidth="900"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="CanResize">
 
-    <Grid Margin="10">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="MinHeight" Value="36"/>
+            <Setter Property="Padding" Value="14,6"/>
+            <Setter Property="Margin" Value="4"/>
+            <Setter Property="FontSize" Value="14"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="MinHeight" Value="34"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="TabItem">
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="Padding" Value="18,10"/>
+        </Style>
+        <Style TargetType="GroupBox">
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="Padding" Value="10"/>
+            <Setter Property="Margin" Value="0,8"/>
+        </Style>
+        <Style TargetType="DataGrid">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="RowHeight" Value="27"/>
+            <Setter Property="ColumnHeaderHeight" Value="30"/>
+            <Setter Property="CanUserResizeRows" Value="False"/>
+            <Setter Property="HeadersVisibility" Value="Column"/>
+            <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="AutoGenerateColumns" Value="False"/>
+        </Style>
+    </Window.Resources>
 
+    <Grid Margin="18">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="190"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
-            <RowDefinition Height="130"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- BAŞLIK -->
-        <StackPanel Grid.Row="0" Margin="0,0,0,10">
-            <TextBlock Text="Storage Connection Stability Test"
-                       FontSize="23"
-                       FontWeight="Bold"/>
+        <Border Grid.Row="0" Padding="4,0,4,14">
+            <DockPanel LastChildFill="True">
+                <Button x:Name="RefreshButton" DockPanel.Dock="Right" Content="Disk Bilgilerini Yenile"
+                        Click="Refresh_Click" MinWidth="190" Margin="8,0,0,0"/>
+                <StackPanel>
+                    <TextBlock Text="Storage Connection Stability Test"
+                               FontSize="27" FontWeight="Bold"/>
+                    <TextBlock x:Name="OsText" Margin="0,5,0,0" FontSize="13"
+                               TextWrapping="Wrap"/>
+                    <WrapPanel Margin="0,5,0,0">
+                        <TextBlock Text="Disk türü" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="MediaBox" Width="95" Margin="8,0,18,0" SelectionChanged="ProfileChanged">
+                            <ComboBoxItem Content="HDD"/><ComboBoxItem Content="SSD"/>
+                        </ComboBox>
+                        <TextBlock Text="Form faktörü" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="FormBox" Width="110" Margin="8,0" SelectionChanged="ProfileChanged">
+                            <ComboBoxItem Content="2,5 inç"/><ComboBoxItem Content="3,5 inç"/>
+                            <ComboBoxItem Content="M.2"/><ComboBoxItem Content="Diğer"/>
+                        </ComboBox>
+                    </WrapPanel>
+                </StackPanel>
+            </DockPanel>
+        </Border>
 
-            <TextBlock x:Name="OsText"
-                       Margin="0,5,0,0"
-                       FontSize="13"/>
-        </StackPanel>
+        <TabControl Grid.Row="1">
+            <TabItem Header="Diskler ve Bilgiler">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="3*" MinHeight="190"/>
+                        <RowDefinition Height="2*" MinHeight="95"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <GroupBox Grid.Row="0" Header="Bağlı diskler" Padding="4" Margin="0,0,0,4">
+                        <DataGrid x:Name="DiskGrid" SelectionChanged="DiskGrid_SelectionChanged"
+                                  ScrollViewer.VerticalScrollBarVisibility="Auto">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Sürücü" Binding="{Binding DriveLetter}" Width="100"/>
+                                <DataGridTextColumn Header="Disk" Binding="{Binding DiskNumber}" Width="70"/>
+                                <DataGridTextColumn Header="Model" Binding="{Binding Model}" Width="2*"/>
+                                <DataGridTextColumn Header="Kapasite" Binding="{Binding SizeText}" Width="120"/>
+                                <DataGridTextColumn Header="Arayüz" Binding="{Binding InterfaceType}" Width="110"/>
+                                <DataGridTextColumn Header="USB VID/PID" Binding="{Binding VidPid}" Width="140"/>
+                                <DataGridTextColumn Header="Cihaz" Binding="{Binding DeviceName}" Width="2*"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </GroupBox>
+                    <GroupBox Grid.Row="1" Header="Seçili disk ve bağlantı ayrıntıları">
+                        <TextBox x:Name="DetailBox" FontFamily="Consolas" FontSize="13"
+                                 IsReadOnly="True" TextWrapping="NoWrap"
+                                 HorizontalScrollBarVisibility="Auto"
+                                 VerticalScrollBarVisibility="Auto"
+                                 VerticalContentAlignment="Top"/>
+                    </GroupBox>
+                    <GroupBox Grid.Row="2" Header="Servis formu için kısa sonuç">
+                        <TextBox x:Name="SummaryBox" FontFamily="Consolas" FontSize="13"
+                                 IsReadOnly="True" TextWrapping="Wrap"
+                                 VerticalScrollBarVisibility="Auto" MinHeight="55"
+                                 VerticalContentAlignment="Top"/>
+                    </GroupBox>
+                </Grid>
+            </TabItem>
 
+            <TabItem Header="Yazma ve Okuma Testleri">
+                <Grid Margin="20">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Önce ‘Diskler ve Bilgiler’ sekmesinden test edilecek diski seçin."
+                               FontSize="15" Margin="4,0,4,16" TextWrapping="Wrap"/>
+                    <GroupBox Grid.Row="1" Header="Ardışık yazma testi">
+                        <Grid Margin="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="120"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Test miktarı (GB):" VerticalAlignment="Center" Margin="4"/>
+                            <TextBox x:Name="SizeBox" Grid.Column="1" Text="50" Margin="4"/>
+                            <Button x:Name="StartButton" Grid.Column="2" Content="Yazma testini başlat" Click="StartButton_Click"/>
+                            <Button x:Name="StopButton" Grid.Column="3" Content="Testi durdur" IsEnabled="False" Click="StopButton_Click"/>
+                        </Grid>
+                    </GroupBox>
+                    <GroupBox Grid.Row="2" Header="Sürekli okuma testi">
+                        <Grid Margin="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="120"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="100"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Okuma dosyası (GB):" VerticalAlignment="Center" Margin="4"/>
+                            <TextBox x:Name="ReadSizeBox" Grid.Column="1" Text="2" Margin="4"/>
+                            <TextBlock Grid.Column="2" Text="Süre (dakika):" VerticalAlignment="Center" Margin="14,4,4,4"/>
+                            <TextBox x:Name="ReadDurationBox" Grid.Column="3" Text="30" Margin="4"/>
+                            <Button x:Name="ReadStartButton" Grid.Column="4" Content="Okuma testini başlat" Click="ReadStartButton_Click"/>
+                        </Grid>
+                    </GroupBox>
+                    <Border Grid.Row="3" Margin="4,18,4,4" Padding="16" Background="#FFF3F4F6" CornerRadius="6">
+                        <StackPanel>
+                            <TextBlock Text="Test ilerlemesi" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                            <ProgressBar x:Name="TestProgress" Height="24" Minimum="0" Maximum="100"/>
+                            <TextBlock x:Name="StatusText" Text="Hazır" FontSize="15" FontWeight="SemiBold" Margin="2,12,2,0" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
 
-        <!-- DİSKLER -->
-        <DataGrid x:Name="DiskGrid"
-                  Grid.Row="1"
-                  AutoGenerateColumns="False"
-                  IsReadOnly="True"
-                  SelectionChanged="DiskGrid_SelectionChanged"
-                  CanUserResizeRows="False"
-                  HeadersVisibility="Column"
-                  ScrollViewer.VerticalScrollBarVisibility="Auto">
+            <TabItem Header="Uyku ve Bağlantı İzleme">
+                <Grid Margin="20">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Margin="4,0,4,16">
+                        <TextBlock Text="Pasif izleme ve motor durumu" FontSize="22" FontWeight="Bold"/>
+                        <TextBlock Margin="0,8,0,0" FontSize="14" TextWrapping="Wrap"
+                                   Text="Windows güç durumu ve aygıt bağlantı olayları"/>
+                        <CheckBox x:Name="SampleBox" Margin="0,8" Content="HDD güç modunu 15 saniyede bir sorgula (ATA komutu gönderir)"/>
+                    </StackPanel>
+                    <WrapPanel Grid.Row="1" Margin="0,0,0,14">
+                        <Button x:Name="MonitorStartButton" Content="İzlemeyi başlat" MinWidth="210" Click="MonitorStartButton_Click"/>
+                        <Button x:Name="MonitorStopButton" Content="İzlemeyi durdur" MinWidth="170" IsEnabled="False" Click="MonitorStopButton_Click"/>
+                        <Button x:Name="QueryPowerButton" Content="Motor durumunu sorgula…" MinWidth="240" Click="QueryPowerButton_Click"/>
+                    </WrapPanel>
+                    <GroupBox Grid.Row="2" Header="Canlı olay günlüğü">
+                        <TextBox x:Name="MonitorLogBox" FontFamily="Consolas" FontSize="14"
+                                 IsReadOnly="True" TextWrapping="Wrap"
+                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                 VerticalContentAlignment="Top"/>
+                    </GroupBox>
+                </Grid>
+            </TabItem>
 
-            <DataGrid.Columns>
+            <TabItem Header="RMAERP">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Margin="16">
+                        <TextBlock Text="RMAERP servis testi bağlantısı" FontSize="22" FontWeight="Bold"/>
+                        <StackPanel x:Name="RmaFields">
+                            <GroupBox Header="Bağlantı">
+                                <StackPanel>
+                                    <Label Content="RMAERP adresi" Target="{Binding ElementName=RmaUrl}"/>
+                                    <TextBox x:Name="RmaUrl" Text="http://localhost" TextChanged="RmaEndpointChanged"/>
+                                    <Label Content="Entegrasyon anahtarı (bu oturum için)" Target="{Binding ElementName=RmaToken}"/>
+                                    <PasswordBox x:Name="RmaToken" Loaded="RmaLoadLocalKey" Padding="8,5" MinHeight="34"/>
+                                </StackPanel>
+                            </GroupBox>
+                            <GroupBox Header="1. Servis kalemini bul">
+                                <StackPanel>
+                                    <WrapPanel>
+                                        <ComboBox x:Name="RmaSearchType" SelectedIndex="0" MinWidth="160" Margin="4" AutomationProperties.Name="Arama türü">
+                                            <ComboBoxItem Content="Seri numarası"/><ComboBoxItem Content="Servis kayıt no"/><ComboBoxItem Content="Servis kalem no"/>
+                                        </ComboBox>
+                                        <TextBox x:Name="RmaSearchText" MinWidth="200" MaxLength="255" Margin="4" AutomationProperties.Name="Aranacak değer"/>
+                                        <Button Content="Seçili diskin serisini al" Click="RmaCopySerial"/>
+                                        <Button Content="Servis kaydını ara" Click="RmaSearch"/>
+                                    </WrapPanel>
+                                    <Label Content="Sonucun ekleneceği açık servis kalemi" Target="{Binding ElementName=RmaItems}"/>
+                                    <ComboBox x:Name="RmaItems"/>
+                                </StackPanel>
+                            </GroupBox>
+                            <GroupBox Header="2. Test sonucunu kontrol et ve gönder">
+                                <StackPanel>
+                                    <Label Content="Test adı" Target="{Binding ElementName=RmaName}"/>
+                                    <TextBox x:Name="RmaName" MaxLength="255" Text="Bağlantı kararlılığı testi"/>
+                                    <WrapPanel Margin="0,6">
+                                        <ComboBox x:Name="RmaStage" Margin="4" MinWidth="160" AutomationProperties.Name="Test aşaması">
+                                            <ComboBoxItem Content="Arıza tespiti"/><ComboBoxItem Content="Son kontrol"/>
+                                        </ComboBox>
+                                        <ComboBox x:Name="RmaOutcome" Margin="4" MinWidth="150" AutomationProperties.Name="Test durumu">
+                                            <ComboBoxItem Content="Başarılı"/><ComboBoxItem Content="Başarısız"/>
+                                        </ComboBox>
+                                        <Button Content="Son test özetini al" Click="RmaCopySummary"/>
+                                    </WrapPanel>
+                                    <Label Content="Servise kaydedilecek sonuç" Target="{Binding ElementName=RmaResult}"/>
+                                    <TextBox x:Name="RmaResult" AcceptsReturn="True" TextWrapping="Wrap" MaxLength="5000" Height="110" VerticalScrollBarVisibility="Auto"/>
+                                    <Button Content="Sonucu RMAERP’ye gönder" Click="RmaSend" HorizontalAlignment="Left"/>
+                                </StackPanel>
+                            </GroupBox>
+                        </StackPanel>
+                        <TextBlock x:Name="RmaStatus" Text="Hazır. Arama servis kaydını değiştirmez." TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
 
-                <DataGridTextColumn Header="Sürücü"
-                                    Binding="{Binding DriveLetter}"
-                                    Width="70"/>
-
-                <DataGridTextColumn Header="Disk"
-                                    Binding="{Binding DiskNumber}"
-                                    Width="55"/>
-
-                <DataGridTextColumn Header="Model"
-                                    Binding="{Binding Model}"
-                                    Width="230"/>
-
-                <DataGridTextColumn Header="Kapasite"
-                                    Binding="{Binding SizeText}"
-                                    Width="100"/>
-
-                <DataGridTextColumn Header="Arayüz"
-                                    Binding="{Binding InterfaceType}"
-                                    Width="100"/>
-
-                <DataGridTextColumn Header="USB VID/PID"
-                                    Binding="{Binding VidPid}"
-                                    Width="120"/>
-
-                <DataGridTextColumn Header="Cihaz"
-                                    Binding="{Binding DeviceName}"
-                                    Width="*"/>
-
-            </DataGrid.Columns>
-
-        </DataGrid>
-
-
-        <!-- TEST AYARLARI -->
-        <Grid Grid.Row="2" Margin="0,10,0,5">
-
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="100"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-
-            <TextBlock Grid.Column="0"
-                       VerticalAlignment="Center"
-                       Text="Test miktarı (GB):"
-                       Margin="0,0,8,0"/>
-
-            <TextBox x:Name="SizeBox"
-                     Grid.Column="1"
-                     Text="50"
-                     Height="28"
-                     VerticalContentAlignment="Center"/>
-
-            <Button x:Name="StartButton"
-                    Grid.Column="2"
-                    Content="Yazma Testini Başlat"
-                    Width="165"
-                    Height="30"
-                    Margin="15,0,5,0"
-                    Click="StartButton_Click"/>
-
-            <Button x:Name="StopButton"
-                    Grid.Column="3"
-                    Content="Testi Durdur"
-                    Width="110"
-                    Height="30"
-                    IsEnabled="False"
-                    Margin="5,0"
-                    Click="StopButton_Click"/>
-
-            <Button Grid.Column="4"
-                    Content="Bilgileri Yenile"
-                    Width="120"
-                    Height="30"
-                    Margin="5,0"
-                    Click="Refresh_Click"/>
-
-            <TextBlock Grid.Column="5"
-                       x:Name="StatusText"
-                       VerticalAlignment="Center"
-                       Margin="15,0,0,0"
-                       FontWeight="Bold"/>
-
-        </Grid>
-
-
-        <!-- PROGRESS -->
-        <ProgressBar x:Name="TestProgress"
-                     Grid.Row="3"
-                     Height="20"
-                     Minimum="0"
-                     Maximum="100"
-                     Margin="0,0,0,10"/>
-
-
-        <!-- DETAY -->
-        <GroupBox Grid.Row="4"
-                  Header="Cihaz / Bağlantı Bilgileri"
-                  Margin="0,0,0,10">
-
-            <TextBox x:Name="DetailBox"
-                     FontFamily="Consolas"
-                     FontSize="13"
-                     IsReadOnly="True"
-                     TextWrapping="NoWrap"
-                     HorizontalScrollBarVisibility="Auto"
-                     VerticalScrollBarVisibility="Auto"/>
-
-        </GroupBox>
-
-
-        <!-- KISA SONUÇ -->
-        <GroupBox Grid.Row="5"
-                  Header="Servis Formu İçin Kısa Sonuç">
-
-            <TextBox x:Name="SummaryBox"
-                     FontFamily="Consolas"
-                     FontSize="13"
-                     IsReadOnly="True"
-                     TextWrapping="Wrap"
-                     VerticalScrollBarVisibility="Auto"/>
-
-        </GroupBox>
-
+        <Border Grid.Row="2" Margin="4,12,4,0" Padding="10,6" Background="#FFF3F4F6" CornerRadius="4">
+            <TextBlock Text="Önce diski, disk türünü ve form faktörünü seçin. İzleme raporu durdurulduğunda kaydedilir."
+                       FontSize="13" TextWrapping="Wrap"/>
+        </Border>
     </Grid>
-
 </Window>
